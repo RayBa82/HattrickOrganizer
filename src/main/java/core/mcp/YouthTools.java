@@ -50,6 +50,9 @@ public final class YouthTools {
 
     private static final String PLAYER_ID = "playerId";
     private static final String PLAYERS = "players";
+    private static final String INCLUDE_REPORTS = "includeReports";
+    private static final String SINCE_DATE = "sinceDate";
+    private static final String BULK = "bulk";
     private static final String MATCH_ID = "matchId";
     private static final String MATCH_TYPE = "matchType";
     private static final String DATE = "date";
@@ -99,11 +102,24 @@ public final class YouthTools {
                                 + "estimate), level (known current level), max (known potential), "
                                 + "maxReached, top3; skills HO knows nothing of are left out. Plus "
                                 + "age, promotable in (days), specialty, available false if out, "
-                                + "and the last youth match. get_youth_player has comments and "
-                                + "the per-match development.",
-                        McpTool.schema(new JsonObject()),
-                        args -> youthSquad())
-                        .withBudget("Ask get_youth_player for one playerId instead.",
+                                + "and the last youth match. includeReports adds every player's "
+                                + "comments (get_youth_player has the development).",
+                        McpTool.schema(McpTool.properties(
+                                INCLUDE_REPORTS, McpTool.prop(BOOLEAN, "every player in full, as "
+                                        + "get_youth_player has it without the development: skills "
+                                        + "with start values, potential, minimumOverallSkillsLevel, "
+                                        + "scout, scoutComments and trainerReports. Default false"),
+                                SINCE_DATE, McpTool.prop(STRING, "with includeReports: only the "
+                                        + "trainerReports of this day on or after (yyyy-MM-dd or "
+                                        + "yyyy-MM-dd HH:mm:ss, Hattrick time); scoutComments carry "
+                                        + "no date and stay"),
+                                BULK, McpTool.prop(BOOLEAN, "for scripts: the players as a JSON "
+                                        + "file to download (HTTP GET of the returned download path "
+                                        + "on the MCP endpoint); the answer keeps the header, count "
+                                        + "and a 3-player preview. Default false"))),
+                        YouthTools::youthSquad)
+                        .withBudget("Leave includeReports off, or pass bulk; or ask get_youth_player "
+                                        + "for one playerId.",
                                 McpTool.OptionalSection.perItem(PLAYERS, LAST_MATCH, LAST_MATCH)),
                 new McpTool("get_youth_player",
                         "One youth player in detail: skills with start values, the scout's "
@@ -205,16 +221,41 @@ public final class YouthTools {
         return model;
     }
 
-    private static JsonObject youthSquad() throws McpToolException {
+    private static JsonObject youthSquad(JsonObject args) throws McpToolException {
         final var model = youthModel();
+        final var reports = McpJson.optBool(args, INCLUDE_REPORTS, false);
+        final var since = sinceDate(args);
         final var players = new JsonArray();
         model.getCurrentYouthPlayers().stream()
                 .sorted(Comparator.comparingInt(YouthPlayer::getCanBePromotedIn))
-                .forEach(p -> players.add(playerRow(p, false)));
+                .forEach(p -> players.add(reports ? playerWithReports(p, since) : playerRow(p, false)));
         final var out = new JsonObject();
         out.addProperty(COUNT, players.size());
         out.add(PLAYERS, players);
-        return out;
+        return McpJson.optBool(args, BULK, false) ? McpDownloads.bulk(out, PLAYERS) : out;
+    }
+
+    private static @Nullable HODateTime sinceDate(JsonObject args) throws McpToolException {
+        final var text = McpJson.optString(args, SINCE_DATE, "");
+        if (text.isBlank()) {
+            return null;
+        }
+        try {
+            return HODateTime.fromHT(text.trim());
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new McpToolException(SINCE_DATE + " must be yyyy-MM-dd or yyyy-MM-dd HH:mm:ss, got: " + text);
+        }
+    }
+
+    /** A squad row in full, with the scout's and the coach's comments (trainerReports from since on). */
+    private static JsonObject playerWithReports(YouthPlayer p, @Nullable HODateTime since) {
+        final var row = playerRow(p, true);
+        row.addProperty("potential", p.getPotential());
+        row.addProperty("minimumOverallSkillsLevel", round2(p.getMinimumOverallSkillsLevel()));
+        addIfPresent(row, "scout", p.getScoutName());
+        row.add(SCOUT_COMMENTS, scoutComments(p));
+        row.add(TRAINER_REPORTS, trainerReports(p, since));
+        return row;
     }
 
     private static JsonObject youthAvatars() throws McpToolException {
@@ -262,7 +303,7 @@ public final class YouthTools {
         addIfPresent(out, "nativeCountry", player.getNativeCountryName());
         addIfPresent(out, "scout", player.getScoutName());
         out.add(SCOUT_COMMENTS, scoutComments(player));
-        out.add(TRAINER_REPORTS, trainerReports(player));
+        out.add(TRAINER_REPORTS, trainerReports(player, null));
         out.add(DEVELOPMENT, development(player, limit));
         return out;
     }
@@ -381,9 +422,10 @@ public final class YouthTools {
         return out;
     }
 
-    private static JsonArray trainerReports(YouthPlayer p) {
+    private static JsonArray trainerReports(YouthPlayer p, @Nullable HODateTime since) {
         final var out = new JsonArray();
         p.getTrainerComments().stream()
+                .filter(c -> since == null || c.getReportDate() != null && !c.getReportDate().isBefore(since))
                 .sorted(Comparator.comparing(YouthTrainerComment::getReportDate,
                         Comparator.nullsLast(Comparator.reverseOrder())))
                 .forEach(c -> {

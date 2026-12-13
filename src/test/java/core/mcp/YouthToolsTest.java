@@ -12,6 +12,7 @@ import core.model.enums.MatchType;
 import core.model.player.IMatchRoleID;
 import core.net.ChppWriteService;
 import module.youth.YouthPlayer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -37,6 +38,14 @@ class YouthToolsTest {
         HOVerwaltung.instance().setModel(model);
     }
 
+    @AfterEach
+    void forgetStoredYouthPlayers() {
+        // reading the squad files the players' development in the test database
+        // the players are born with hrf id 0, the model's HRF is 42
+        core.db.DBManager.instance().storeYouthPlayers(0, java.util.List.of());
+        core.db.DBManager.instance().storeYouthPlayers(42, java.util.List.of());
+    }
+
     private static YouthPlayer youthPlayer(int id, int injuryLevel, int cards) {
         final var p = new YouthPlayer();
         p.setId(id);
@@ -45,6 +54,9 @@ class YouthToolsTest {
         p.setLastName("No" + id);
         p.setInjuryLevel(injuryLevel);
         p.setCards(cards);
+        for (final var skillId : YouthPlayer.skillIds) {
+            p.setSkillInfo(new module.youth.YouthSkillInfo(skillId));
+        }
         return p;
     }
 
@@ -161,6 +173,101 @@ class YouthToolsTest {
         } finally {
             Files.deleteIfExists(avatar);
         }
+    }
+
+    private static com.google.gson.JsonObject squad(String args) throws Exception {
+        final var tool = YouthTools.tools().stream()
+                .filter(t -> t.name().equals("get_youth_squad")).findFirst().orElseThrow();
+        return tool.handler().call(com.google.gson.JsonParser.parseString(args).getAsJsonObject());
+    }
+
+    @Test
+    void youthSquad_withoutIncludeReportsHasNoComments() throws Exception {
+        final var first = squad("{}").getAsJsonArray("players").get(0).getAsJsonObject();
+
+        assertThat(first.has("trainerReports")).isFalse();
+        assertThat(first.has("scoutComments")).isFalse();
+        assertThat(first.has("potential")).isFalse();
+    }
+
+    @Test
+    void youthSquad_includeReportsAddsTheCommentsOfEveryPlayer() throws Exception {
+        final var out = squad("{\"includeReports\": true}");
+
+        assertThat(out.get("count").getAsInt()).isEqualTo(15);
+        for (final var row : out.getAsJsonArray("players")) {
+            final var player = row.getAsJsonObject();
+            assertThat(player.has("potential")).isTrue();
+            assertThat(player.has("minimumOverallSkillsLevel")).isTrue();
+            assertThat(player.get("scoutComments").isJsonArray()).isTrue();
+            assertThat(player.get("trainerReports").isJsonArray()).isTrue();
+        }
+    }
+
+    @Test
+    void youthSquad_sinceDateInTheFutureLeavesNoTrainerReports() throws Exception {
+        final var out = squad("{\"includeReports\": true, \"sinceDate\": \"2999-01-01\"}");
+
+        for (final var row : out.getAsJsonArray("players")) {
+            assertThat(row.getAsJsonObject().getAsJsonArray("trainerReports")).isEmpty();
+        }
+    }
+
+    private static final int REPORTED_PLAYER = 910_000_100;
+
+    /** One more youth player with two stored coach reports, 2026-11-01 and 2026-11-10 12:00. */
+    private void aPlayerWithTwoReports() {
+        final var id = REPORTED_PLAYER;
+        final var early = new module.youth.YouthTrainerComment();
+        early.setYouthPlayerId(id);
+        early.setReportDate(core.util.HODateTime.fromHT("2026-11-01 10:00:00"));
+        early.setReportType(1);
+        early.setText("early");
+        final var late = new module.youth.YouthTrainerComment();
+        late.setYouthPlayerId(id);
+        late.setReportDate(core.util.HODateTime.fromHT("2026-11-10 12:00:00"));
+        late.setReportType(1);
+        late.setText("late");
+        core.db.DBManager.instance().storeYouthTrainerComments(java.util.List.of(early, late));
+        model.addYouthPlayer(youthPlayer(id, -1, 0));
+    }
+
+    private static int reportsSince(String sinceDate) throws Exception {
+        final var out = squad("{\"includeReports\": true, \"sinceDate\": \"" + sinceDate + "\"}");
+
+        return out.getAsJsonArray("players").asList().stream().map(JsonElement::getAsJsonObject)
+                .filter(p -> p.get("id").getAsInt() == REPORTED_PLAYER).findFirst().orElseThrow()
+                .getAsJsonArray("trainerReports").size();
+    }
+
+    @Test
+    void youthSquad_sinceDateKeepsTheReportsFromThatMomentOn() throws Exception {
+        aPlayerWithTwoReports();
+
+        assertThat(reportsSince("2026-10-01")).isEqualTo(2);
+        assertThat(reportsSince("2026-11-10")).isEqualTo(1);
+        assertThat(reportsSince("2026-11-10 12:00:00")).isEqualTo(1); // the boundary is inclusive
+        assertThat(reportsSince("2026-11-10 12:00:01")).isZero();
+    }
+
+    @Test
+    void youthSquad_aBadSinceDateIsRefusedWithOrWithoutIncludeReports() {
+        assertThatExceptionOfType(McpToolException.class)
+                .isThrownBy(() -> squad("{\"includeReports\": true, \"sinceDate\": \"yesterday\"}"))
+                .withMessageContaining("sinceDate");
+        assertThatExceptionOfType(McpToolException.class)
+                .isThrownBy(() -> squad("{\"sinceDate\": \"yesterday\"}"))
+                .withMessageContaining("sinceDate");
+    }
+
+    @Test
+    void youthSquad_bulkPutsThePlayersInTheDownload() throws Exception {
+        final var out = squad("{\"includeReports\": true, \"bulk\": true}");
+
+        assertThat(out.get("count").getAsInt()).isEqualTo(15);
+        assertThat(out.has("players")).isFalse();
+        assertThat(out.getAsJsonArray("preview")).hasSize(3);
+        assertThat(out.get("download").getAsString()).isNotBlank();
     }
 
     @Test
